@@ -2,6 +2,11 @@
 // KeyCRM MCP Server для Cloudflare Workers
 // Версія 8.4 — закрито відкритий ендпоінт.
 //
+// v8.4.12 (тільки додано):
+//   [НОВЕ] find_repeat_orders: кілька живих замовлень на один номер телефону, без
+//          огляду на ім'я і картку покупця. Режими «одне замовлення» і «період».
+//          Лише читає.
+//
 // v8.4.11 (тільки додано):
 //   [НОВЕ] виробник Тимофеева (з 27.10.2026; категорія KeyCRM 10, тег Timofeeva):
 //          у MANUFACTURER_TAGS (get_period_summary) і CATEGORY_TAG (create_order),
@@ -94,7 +99,7 @@ export default {
     if (request.method === 'OPTIONS') return corsResponse(null, 204);
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === '/') {
-      return corsResponse(JSON.stringify({ status: 'KeyCRM MCP Server v8.4.11 running ✓' }), 200);
+      return corsResponse(JSON.stringify({ status: 'KeyCRM MCP Server v8.4.12 running ✓' }), 200);
     }
     // /mcp або /mcp/<секрет> — друге для клієнтів, де можна задати лише URL.
     if (request.method === 'POST' && (url.pathname === '/mcp' || url.pathname.startsWith('/mcp/'))) {
@@ -225,7 +230,7 @@ async function handleMessage(message, env) {
         return { jsonrpc:'2.0', id, result:{
           protocolVersion:'2024-11-05',
           capabilities:{tools:{}},
-          serverInfo:{name:'keycrm-mcp',version:'8.4.11'}
+          serverInfo:{name:'keycrm-mcp',version:'8.4.12'}
         }};
       case 'notifications/initialized': return null;
       case 'ping': return { jsonrpc:'2.0', id, result:{} };
@@ -446,6 +451,22 @@ const TOOLS = [
         status_ids: { type: 'array', items: { type: 'number' }, description: 'Статуси, які сканувати (опціонально). За замовчуванням усі до відправки: [1,2,3,4,23,25,26,33,34,6]' }
       },
       required: ['skus']
+    }
+  },
+  {
+    name: 'find_repeat_orders',
+    description: 'Повторні замовлення за НОМЕРОМ ТЕЛЕФОНУ: кілька живих замовлень на один номер. Імʼя і картка покупця (client_id) не враховуються — KeyCRM зливає покупців лише коли збігаються і імʼя, і телефон, тому повтор із іншим іменем оператор у картці не бачить. Номер береться з buyer.phone і shipping.recipient_phone, порівнюється у вигляді 380XXXXXXXXX. ДВА РЕЖИМИ: order_id — інші живі замовлення на номер цього замовлення в межах window_days від нього; date_from + date_to — усі групи номерів, де серед замовлень, створених за період, більше одного живого. По кожному замовленню: id, дата створення (UTC), статус, менеджер, client_id, джерело, товари з кольором і розміром (без апсейлів). По групі: останні 4 цифри номера, скільки карток покупця, similarity (той самий товар, колір і розмір / той самий товар, інший колір чи розмір / різні товари). Підсумок: скільки груп і скільки замовлень отримали б мітку. ЛИШЕ ЧИТАЄ, у KeyCRM нічого не змінює. Рахує на сервері. ДОВГИЙ ПЕРІОД: якщо complete: false — виклич ще раз з тими самими аргументами і cursor = next.cursor; кожен виклик віддає свої групи, summary накопичується.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        order_id:  { type: 'number', description: 'Режим «одне замовлення»: ID замовлення' },
+        date_from: { type: 'string', description: 'Режим «період»: дата створення від, YYYY-MM-DD (UTC-доба)' },
+        date_to:   { type: 'string', description: 'Режим «період»: дата створення до, YYYY-MM-DD' },
+        window_days: { type: 'number', description: 'Скільки днів між датами створення ще вважати повтором. За замовчуванням 14.' },
+        live_status_ids: { type: 'array', items: { type: 'number' }, description: 'Які статуси вважати живими. За замовчуванням [1,2,3,4,23,25,26,33,34,6,9,20]: до відправки і в дорозі. Не живі: 12 (викуплено), відмови на пошті 28/32/35 і вся група «Відмінено», зокрема 22 «Дубль».' },
+        cursor:    { type: 'string', description: 'Лише режим «період», для продовження: next.cursor з попередньої відповіді, без змін.' },
+        max_pages: { type: 'number', description: 'Режим «період»: скільки сторінок по 50 замовлень гортати за виклик, 1–44 (за замовчуванням 44).' }
+      }
     }
   },
   {
@@ -777,7 +798,8 @@ async function callTool(name, args, apiKey, npKey = '') {
     case 'get_product_offers':     return getProductOffers(apiKey, args);
     case 'get_offer_stocks':       return getOfferStocks(apiKey, args);
     case 'get_offer_reserve_holders': return getOfferReserveHolders(apiKey, args);
-    case 'create_order':           return createOrder(apiKey, args, npKey);
+    case 'find_repeat_orders':     return findRepeatOrders(apiKey, args);
+    case 'create_order':          return createOrder(apiKey, args, npKey);
     case 'get_keycrm_users':       return getKeyCrmUsers(apiKey);
     case 'get_all_products':       return getAllProducts(apiKey, args);
     case 'update_product':         return updateProduct(apiKey, args);
@@ -2782,6 +2804,274 @@ async function getOfferReserveHolders(apiKey, args = {}) {
     ...(missing.length ? { missing_skus: missing } : {}),
     skus: findReserveHolders(orders, skus, stocks, statusNames),
     note: 'holders — замовлення з рядком на цей SKU, найраніше підтверджені першими. over_stock: true — на цей рядок штуки не вистачає (залишок уже покрив раніших). Рядки fulfilled (списані при відправці) не показуються. reserve_mismatch — частину резерву тримають замовлення в статусах, яких не скановано.'
+  };
+}
+
+// ─── [НОВЕ v8.4.12] Повторні замовлення за номером телефону ───
+//
+// НАВІЩО: KeyCRM зливає покупців лише коли збігаються і ім'я, і телефон. Той самий
+// номер з іншим іменем — нова картка покупця, а оператор бачить повтор тільки в межах
+// однієї картки. Так на один номер назбирується кілька живих замовлень: одне вже їде,
+// а на інше ще дзвонять. Тут замовлення зводяться за самим номером; ім'я і client_id
+// не враховуються. Інструмент лише читає.
+//
+// ЩО ПЕРЕВІРЕНО (10.12.2026, на живих замовленнях): номер лежить у buyer.phone і
+// shipping.recipient_phone як «+380…»; filter[buyer_phone] знаходить замовлення з усіх
+// карток покупця з цим номером, хоч як його записати (380…, +380…, 0…);
+// filter[created_between] рахує UTC-доби.
+//
+// ДОВГИЙ ПЕРІОД: групу не можна закрити, поки не прочитано ще window_days після її
+// останнього замовлення. Тому неповний виклик віддає лише закриті групи, а cursor каже
+// наступному, з якої дати перечитати хвіст і які старші замовлення відкритих груп
+// підняти за id. Номерів телефонів у cursor немає.
+
+const REPEAT_LIVE_STATUSES = [1, 2, 3, 4, 23, 25, 26, 33, 34, 6, 9, 20];   // до відправки + у дорозі
+const REPEAT_WINDOW_DAYS = 14;
+const REPEAT_PAGE_BUDGET = 44;   // 50 підзапитів на виклик мінус довідник джерел і запас
+const REPEAT_INCLUDE = 'buyer,shipping,products.offer,manager';
+
+// ⟪repeat-orders⟫ чисті функції без запитів — test/repeat-orders.mjs вирізає їх за цією міткою
+const RP_SIMILARITY = ['той самий товар, колір і розмір', 'той самий товар, інший колір чи розмір', 'різні товари'];
+
+// «+38 (067) 123-45-67» і «0671234567» → «380671234567»
+function rpPhone(raw) {
+  const d = String(raw || '').replace(/\D/g, '');
+  if (d.length === 10 && d[0] === '0') return '38' + d;
+  return d.length >= 9 ? d : '';
+}
+
+// Замовлення з GET /order → рядок відповіді (row) і службові поля для зведення.
+function rpRecord(o, statusNames, sourceNames) {
+  const items = (o.products || []).filter(p => isBaseProduct(p.name, p.sku)).map(p => {
+    const src = vfProps(p);
+    return {
+      article: extractArticle(p.name) || String(p.name || '').trim().toLowerCase(),
+      name: p.name,
+      color: vfColor(variantProp(src, /колір|цвет|color/i)),
+      size: vfSize(variantProp(src, /розмір|размер|size/i)),
+      qty: Number(p.quantity) > 0 ? Number(p.quantity) : 1,
+    };
+  });
+  return {
+    ts: Date.parse(o.created_at) || 0,
+    phones: [...new Set([rpPhone(o.buyer?.phone), rpPhone(o.shipping?.recipient_phone)].filter(Boolean))],
+    articles: [...new Set(items.map(i => i.article))].sort().join('|'),
+    variants: [...new Set(items.map(i => `${i.article}~${i.color}~${i.size}`))].sort().join('|'),
+    row: {
+      id: o.id,
+      created_at: String(o.created_at || '').slice(0, 16).replace('T', ' '),
+      status_id: o.status_id,
+      status: statusNames[o.status_id] || String(o.status_id),
+      manager: o.manager?.full_name || '—',
+      client_id: o.client_id ?? null,
+      source: sourceNames[o.source_id] || (o.source_id != null ? `id ${o.source_id}` : '—'),
+      items: items.map(i => `${i.name} · ${i.color} · ${i.size}` + (i.qty > 1 ? ` ×${i.qty}` : '')),
+    },
+  };
+}
+
+// Група — замовлення зі спільним номером, де між сусідніми за часом не більше windowDays.
+function rpGroups(pool, windowDays) {
+  const parent = new Map(pool.map(r => [r, r]));
+  const find = r => { while (parent.get(r) !== r) r = parent.get(r); return r; };
+  const byPhone = {};
+  for (const r of pool) for (const ph of r.phones) (byPhone[ph] || (byPhone[ph] = [])).push(r);
+  for (const list of Object.values(byPhone)) {
+    list.sort((a, b) => a.ts - b.ts);
+    for (let i = 1; i < list.length; i++) {
+      if (list[i].ts - list[i - 1].ts <= windowDays * 864e5) parent.set(find(list[i]), find(list[i - 1]));
+    }
+  }
+  const groups = new Map();
+  for (const r of pool) {
+    const root = find(r);
+    if (!groups.has(root)) groups.set(root, []);
+    groups.get(root).push(r);
+  }
+  return [...groups.values()].filter(g => g.length > 1).map(g => g.sort((a, b) => a.ts - b.ts));
+}
+
+function rpSimilarity(members) {
+  const same = key => new Set(members.map(m => m[key])).size === 1;
+  return RP_SIMILARITY[same('variants') ? 0 : same('articles') ? 1 : 2];
+}
+
+function rpGroupOut(g) {
+  const seen = {};
+  for (const r of g) for (const ph of r.phones) seen[ph] = (seen[ph] || 0) + 1;
+  return {
+    phone_tail: Object.keys(seen).filter(ph => seen[ph] > 1).map(ph => '…' + ph.slice(-4)).join(', '),
+    orders_count: g.length,
+    client_cards: new Set(g.map(r => r.row.client_id)).size,
+    similarity: rpSimilarity(g),
+    orders: g.map(r => r.row),
+  };
+}
+
+function encodeRepeatCursor(st, sig) {
+  const body = `rp1;f=${st.from};k=${st.keep.join('.')};t=${st.totals.join('.')};c=${st.calls}`;
+  return `${body};h=${vfHash(`${sig}|${body}`)}`;
+}
+
+function decodeRepeatCursor(cursor, sig) {
+  const s = String(cursor || '').trim();
+  const m = s.match(/^(rp1;f=(\d{4}-\d{2}-\d{2});k=([\d.]*);t=([\d.]+);c=(\d+));h=([0-9a-f]{8})$/);
+  if (!m || vfHash(`${sig}|${m[1]}`) !== m[6]) {
+    throw new Error('cursor не підходить: рядок пошкоджено або він від інших date_from/date_to/window_days/live_status_ids. Почни спочатку без cursor.');
+  }
+  const ints = v => (v ? v.split('.').map(Number) : []);
+  return { from: m[2], keep: ints(m[3]), totals: ints(m[4]), calls: Number(m[5]) };
+}
+// ⟪/repeat-orders⟫
+
+async function findRepeatOrders(apiKey, args = {}) {
+  const windowDays = Number(args.window_days) > 0 ? Number(args.window_days) : REPEAT_WINDOW_DAYS;
+  const windowMs = windowDays * 864e5;
+  const live = (Array.isArray(args.live_status_ids) && args.live_status_ids.length
+    ? args.live_status_ids : REPEAT_LIVE_STATUSES).map(Number);
+  const isLive = o => live.includes(Number(o.status_id));
+  const rule = { window_days: windowDays, live_status_ids: live };
+
+  const statusNames = {};
+  for (const list of Object.values(getOrderStatuses().groups)) {
+    for (const s of list) statusNames[s.id] = s.name;
+  }
+  const sourceNames = {};
+  try {
+    const sources = await keycrmGet(apiKey, '/order/source', { limit: 50 });
+    for (const s of (sources.data || [])) sourceNames[s.id] = s.name;
+  } catch { /* без довідника у відповіді лишиться id джерела */ }
+  const rec = o => rpRecord(o, statusNames, sourceNames);
+  const day = ms => new Date(ms).toISOString().slice(0, 10);
+
+  // ── Режим «одне замовлення» ──
+  if (args.order_id) {
+    const base = await keycrmGet(apiKey, `/order/${args.order_id}`, { include: REPEAT_INCLUDE });
+    const me = rec(base);
+    const found = new Map();
+    // Послідовно, не Promise.all: ліміт KeyCRM спільний із лендінгами.
+    for (const ph of me.phones) {
+      const orders = await getAllPages(apiKey, '/order', {
+        'filter[buyer_phone]': ph,
+        'filter[created_between]': `${day(me.ts - windowMs)} 00:00:00, ${day(me.ts + windowMs)} 23:59:59`,
+        include: REPEAT_INCLUDE,
+      }, 5);
+      for (const o of orders) {
+        const r = rec(o);
+        if (o.id !== base.id && isLive(o) && Math.abs(r.ts - me.ts) <= windowMs
+            && r.phones.some(p => me.phones.includes(p))) found.set(o.id, r);
+      }
+    }
+    const others = [...found.values()].sort((a, b) => a.ts - b.ts);
+    const meLive = isLive(base);
+    return {
+      mode: 'order',
+      rule,
+      phone_tail: me.phones.map(p => '…' + p.slice(-4)).join(', ') || null,
+      order: { ...me.row, live: meLive },
+      others_count: others.length,
+      ...(others.length ? { similarity: rpSimilarity([me, ...others]) } : {}),
+      others: others.map(r => r.row),
+      orders_to_tag: meLive && others.length ? others.length + 1 : 0,
+      note: 'others — інші живі замовлення на той самий номер, створені не далі ніж за window_days від цього. Імʼя і client_id не враховуються. ' +
+            'orders_to_tag — скільки замовлень отримали б мітку (це + others), якщо це замовлення саме живе. created_at — UTC. ' +
+            'Обмеження: KeyCRM шукає лише за номером покупця, тож чуже замовлення, де цей номер стоїть тільки в отримувача, сюди не потрапить (режим «період» читає обидва поля).',
+    };
+  }
+
+  // ── Режим «період» ──
+  const { date_from, date_to, cursor } = args;
+  const isDate = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
+  if (!isDate(date_from) || !isDate(date_to)) throw new Error('Передай order_id або date_from і date_to у форматі YYYY-MM-DD');
+  const sig = `${date_from}|${date_to}|${windowDays}|${live.join('.')}`;
+  const st = cursor ? decodeRepeatCursor(cursor, sig)
+                    : { from: date_from, keep: [], totals: [0, 0, 0, 0, 0, 0], calls: 0 };
+  st.calls++;
+
+  const pool = [];
+  for (const id of st.keep) {
+    const o = await keycrmGet(apiKey, `/order/${id}`, { include: REPEAT_INCLUDE });
+    if (isLive(o)) pool.push(rec(o));
+  }
+  const maxPages = Math.min(Math.max(parseInt(args.max_pages, 10) || REPEAT_PAGE_BUDGET, 1), REPEAT_PAGE_BUDGET);
+  const budget = Math.max(maxPages - st.keep.length, 1);
+
+  let page = 1, used = 0, scanned = 0, twoNumbers = 0, lastTs = 0, done = false, stopped = null;
+  while (used < budget) {
+    let data;
+    try {
+      data = await keycrmGet(apiKey, '/order', {
+        'filter[created_between]': `${st.from} 00:00:00, ${date_to} 23:59:59`,
+        include: REPEAT_INCLUDE, sort: 'id', limit: 50, page,
+      });
+    } catch (e) {
+      if (used === 0) throw e;   // нічого не прочитано — cursor, з яким прийшли, лишається дійсним
+      stopped = e.message;       // напр. 429 від KeyCRM: прочитане не губимо
+      break;
+    }
+    used++;
+    const batch = data.data || [];
+    for (const o of batch) {
+      const r = rec(o);
+      scanned++;
+      lastTs = Math.max(lastTs, r.ts);
+      if (!isLive(o) || !r.phones.length) continue;
+      if (r.phones.length > 1) twoNumbers++;
+      pool.push(r);
+    }
+    if (batch.length === 0 || page >= (data.last_page || 1)) { done = true; break; }
+    page++;
+  }
+
+  let groups = rpGroups(pool, windowDays);
+  if (!done) {
+    // Замовлення, створені з цієї дати, ще можуть отримати пару — наступний виклик їх перечитає.
+    const reread = day(lastTs - windowMs);
+    if (reread <= st.from) {
+      throw new Error((stopped ? stopped + ' — ' : '') + 'за один виклик не прочитано й window_days днів замовлень, продовжити нема звідки. Повтори виклик або зменш window_days.');
+    }
+    const rereadTs = Date.parse(reread + 'T00:00:00Z');
+    const open = groups.filter(g => g[g.length - 1].ts >= rereadTs);
+    groups = groups.filter(g => g[g.length - 1].ts < rereadTs);
+    st.keep = open.flat().filter(r => r.ts < rereadTs).map(r => r.row.id);
+    st.from = reread;
+  }
+
+  const out = groups.map(rpGroupOut);
+  st.totals[0] += out.length;
+  for (const g of out) {
+    st.totals[1] += g.orders_count;
+    st.totals[2 + RP_SIMILARITY.indexOf(g.similarity)]++;
+    if (g.client_cards > 1) st.totals[5]++;
+  }
+  const [nGroups, nOrders, sameAll, sameProduct, different, acrossCards] = st.totals;
+
+  return {
+    mode: 'period',
+    date_range: { from: date_from, to: date_to },
+    rule,
+    complete: done,
+    scan: { calls: st.calls, this_call: { pages: used, orders_scanned: scanned, live_orders: pool.length, live_with_two_numbers: twoNumbers } },
+    summary: {
+      groups: nGroups,
+      orders_to_tag: nOrders,
+      groups_across_client_cards: acrossCards,
+      by_similarity: { [RP_SIMILARITY[0]]: sameAll, [RP_SIMILARITY[1]]: sameProduct, [RP_SIMILARITY[2]]: different },
+    },
+    groups: out,
+    ...(done ? {} : {
+      ...(stopped ? { stopped_reason: stopped } : {}),
+      next: {
+        cursor: encodeRepeatCursor(st, sig),
+        reread_from: st.from,
+        how: 'Виклич find_repeat_orders ще раз з тими самими аргументами і cursor = next.cursor (рядок без змін). ' +
+             'groups цього виклику — лише закриті групи; решта прийде далі. summary накопичується між викликами.',
+      },
+    }),
+    note: 'Група — живі замовлення на один номер (покупця або отримувача), між сусідніми за датою створення не більше window_days; імʼя і client_id не враховуються. ' +
+          'phone_tail — останні 4 цифри номера. client_cards — на скільки карток покупця розкидана група (1 — оператор бачить повтор у картці, більше — не бачить). ' +
+          'similarity порівнює набори товарів без апсейлів (Преміум, пакування). orders_to_tag — скільки замовлень отримали б мітку. ' +
+          'live_with_two_numbers — живі замовлення, де номер отримувача не збігається з номером покупця. created_at — UTC, період — UTC-доби.',
   };
 }
 

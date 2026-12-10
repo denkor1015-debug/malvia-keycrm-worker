@@ -50,6 +50,38 @@ mid-call, the tool returns the partial result and a cursor instead of an error.
 get_funnel_by_variant { sku: "21-225", date_from: "2025-11-01", date_to: "2025-11-20" }
 ```
 
+## Repeat orders by phone number: `find_repeat_orders`
+
+KeyCRM merges two customers only when both the name and the phone match. A customer who
+leaves the same number under a different name gets a new customer card, and an operator
+sees repeat orders only inside one card. So several live orders pile up on one number:
+one is already shipped while the call centre keeps dialling about another.
+
+The tool groups orders by the phone number alone (`buyer.phone` and
+`shipping.recipient_phone`, normalised to `380XXXXXXXXX`); the name and `client_id` are
+ignored. It is read-only.
+
+- `order_id`: the other live orders on that order's number, created within `window_days`
+  of it.
+- `date_from` + `date_to`: every group of live orders on one number among the orders
+  created in the period, where neighbours in time are at most `window_days` apart.
+- Defaults: `window_days` 14; live = statuses before shipping and in transit
+  (`live_status_ids`). Completed, refused at the post office and cancelled orders,
+  including the manual "Дубль" status, are not live.
+- Each order: id, creation time (UTC), status, manager, `client_id`, source, products with
+  colour and size. Each group: the last 4 digits of the number, how many customer cards it
+  spans, and whether the orders hold the same product and size. The full number is never
+  returned.
+
+A long period continues with `next.cursor`, like `get_funnel_by_variant`. A group can
+still grow until `window_days` have passed after its last order, so an incomplete call
+returns only the groups that are already closed; the cursor tells the next call which
+date to re-read from.
+
+```
+find_repeat_orders { date_from: "2025-11-01", date_to: "2025-11-14" }
+```
+
 ## ⚠️ This is the single source of truth for the worker code
 
 Old copies of this file live in the business repo (`Malvia Business/tools/`). **They are
@@ -147,6 +179,36 @@ Cloudflare дає 50 підзапитів на виклик, тому один �
 
 ```
 get_funnel_by_variant { sku: "21-225", date_from: "2025-11-01", date_to: "2025-11-20" }
+```
+
+## Повторні замовлення за номером телефону: `find_repeat_orders`
+
+KeyCRM зливає покупців лише коли збігаються і ім'я, і телефон. Клієнт, який лишив той
+самий номер з іншим іменем, отримує нову картку покупця, а оператор бачить повтор тільки
+в межах однієї картки. Так на один номер назбирується кілька живих замовлень: одне вже
+їде, а на інше колл-центр ще дзвонить.
+
+Інструмент зводить замовлення за самим номером (`buyer.phone` і
+`shipping.recipient_phone`, приведені до `380XXXXXXXXX`); ім'я і `client_id` не
+враховуються. Він лише читає.
+
+- `order_id` — інші живі замовлення на номер цього замовлення, створені не далі ніж за
+  `window_days` від нього.
+- `date_from` + `date_to` — усі групи живих замовлень на один номер серед створених за
+  період, де між сусідніми за часом не більше `window_days`.
+- Типово: `window_days` 14; живі — статуси до відправки і в дорозі (`live_status_ids`).
+  Викуплені, відмови на пошті й скасовані, зокрема ручний статус «Дубль», не живі.
+- По замовленню: id, час створення (UTC), статус, менеджер, `client_id`, джерело, товари
+  з кольором і розміром. По групі: останні 4 цифри номера, на скільки карток покупця вона
+  розкидана і чи однаковий у замовленнях товар і розмір. Повний номер не віддається.
+
+Довгий період продовжується через `next.cursor`, як у `get_funnel_by_variant`. Група
+може ще вирости, поки після її останнього замовлення не минуло `window_days`, тому
+неповний виклик віддає лише закриті групи, а cursor каже наступному, з якої дати
+перечитати хвіст.
+
+```
+find_repeat_orders { date_from: "2025-11-01", date_to: "2025-11-14" }
 ```
 
 ## ⚠️ Це єдине джерело правди для коду воркера

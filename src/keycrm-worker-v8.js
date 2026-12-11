@@ -2,6 +2,11 @@
 // KeyCRM MCP Server для Cloudflare Workers
 // Версія 8.4 — закрито відкритий ендпоінт.
 //
+// v8.4.13 (одна константа, логіка не чіпалась):
+//   [ФІКС] вартість повернення НП у get_product_pl: 94 → 150 грн
+//          (акти НП жовт–лист 2026: 149–153 грн/посилку; рішення Дениса 11.12.2026).
+//          Число винесено в NP_RETURN_COST.
+//
 // v8.4.12 (тільки додано):
 //   [НОВЕ] find_repeat_orders: кілька живих замовлень на один номер телефону, без
 //          огляду на ім'я і картку покупця. Режими «одне замовлення» і «період».
@@ -99,7 +104,7 @@ export default {
     if (request.method === 'OPTIONS') return corsResponse(null, 204);
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === '/') {
-      return corsResponse(JSON.stringify({ status: 'KeyCRM MCP Server v8.4.12 running ✓' }), 200);
+      return corsResponse(JSON.stringify({ status: 'KeyCRM MCP Server v8.4.13 running ✓' }), 200);
     }
     // /mcp або /mcp/<секрет> — друге для клієнтів, де можна задати лише URL.
     if (request.method === 'POST' && (url.pathname === '/mcp' || url.pathname.startsWith('/mcp/'))) {
@@ -230,7 +235,7 @@ async function handleMessage(message, env) {
         return { jsonrpc:'2.0', id, result:{
           protocolVersion:'2024-11-05',
           capabilities:{tools:{}},
-          serverInfo:{name:'keycrm-mcp',version:'8.4.12'}
+          serverInfo:{name:'keycrm-mcp',version:'8.4.13'}
         }};
       case 'notifications/initialized': return null;
       case 'ping': return { jsonrpc:'2.0', id, result:{} };
@@ -2003,6 +2008,9 @@ function isBaseProduct(productName, sku) {
   return true;
 }
 
+// Вартість повернення посилки НП, грн. Акти НП жовт–лист 2026: 149–153 грн/посилку.
+const NP_RETURN_COST = 150;
+
 async function getProductPL(apiKey, args) {
   const { sku, date_from, date_to } = args;
   const params = { 'filter[created_between]': `${date_from} 00:00:00, ${date_to} 23:59:59` };
@@ -2132,7 +2140,7 @@ async function getProductPL(apiKey, args) {
     costs_reference: {
       kc_confirmation_base: `${kcApproved} підтверджених × 23 грн = ${kcApproved * 23} грн`,
       kc_upsell_commission: `${Math.round(totalKcUpsell)} грн (з виручки апсейлів)`,
-      return_np_cost:       `${returnCount} × 94 грн = ${returnCount * 94} грн`,
+      return_np_cost:       `${returnCount} × ${NP_RETURN_COST} грн = ${returnCount * NP_RETURN_COST} грн`,
       note_cogs:            'COGS (собівартість) — передай окремо: COGS_USD × курс × кількість викупів',
     },
 
